@@ -481,7 +481,7 @@ test('an unreachable camera is retried, since it said nothing about its account'
   const original = TapoLocalApi.prototype.getPrivacyMode;
   TapoLocalApi.prototype.getPrivacyMode = async function timeout() {
     attempts += 1;
-    throw new Error('TAPO_LOCAL_TIMEOUT');
+    throw new Error('TAPO_LOCAL_TIMEOUT:response');
   };
   try {
     await probePrivacyMode(probed, cloudOnly);

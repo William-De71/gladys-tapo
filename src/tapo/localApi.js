@@ -134,26 +134,81 @@ export function parseCameraResponse(raw) {
 }
 
 /**
+ * Tell whether the camera's answer has fully arrived, without waiting for it
+ * to hang up.
+ *
+ * The request asks for `Connection: close`, and the firmwares measured so far
+ * honour it. One that keeps the connection open after answering would leave
+ * the answer sitting in the buffer until the request timed out — and a privacy
+ * switch never created, on a camera that DID answer. So the answer is
+ * considered complete as soon as its own framing says so: `Content-Length`
+ * bytes of body, or the last chunk of a chunked body.
+ *
+ * The status line is matched with its code (`HTTP/1.1 200`): the request echo
+ * that precedes the answer (see `parseCameraResponse`) also carries
+ * `HTTP/1.1`, followed by a NUL rather than a status code.
+ * @param {Buffer} raw - Everything received so far.
+ * @returns {boolean} True when the answer is complete.
+ * @example
+ * isResponseComplete(buffer);
+ */
+export function isResponseComplete(raw) {
+  const text = raw.toString('latin1');
+  const statusLines = [...text.matchAll(/HTTP\/1\.[01] \d{3}/g)];
+  if (statusLines.length === 0) {
+    return false;
+  }
+  const status = statusLines[statusLines.length - 1].index;
+  const headerEnd = text.indexOf('\r\n\r\n', status);
+  if (headerEnd === -1) {
+    return false;
+  }
+  const headers = text.slice(status, headerEnd);
+  // latin1 keeps one character per byte, so lengths below are byte counts.
+  const body = text.slice(headerEnd + 4);
+
+  if (/^transfer-encoding:\s*chunked/im.test(headers)) {
+    return /(^|\r\n)0\r\n\r\n/.test(body);
+  }
+  const length = /^content-length:\s*(\d+)/im.exec(headers);
+  if (length) {
+    return body.length >= Number(length[1]);
+  }
+  // No framing at all: only the end of the connection tells.
+  return false;
+}
+
+/**
  * POST a JSON body to the camera and return the parsed answer.
  *
  * A raw TLS socket is used rather than `https.request`: the firmware's malformed
  * preamble (see `parseCameraResponse`) makes Node's HTTP parser reject the whole
  * exchange, and the response has to be read as bytes.
+ *
+ * A timeout says how far the exchange got (`TAPO_LOCAL_TIMEOUT:<stage>`):
+ * `connect` (no TCP connection), `tls` (connected, no TLS handshake),
+ * `response` (handshake done, not a byte back) or `partial:<bytes>` (an answer
+ * started and never ended). "No answer" is not a single diagnosis, and a user's
+ * log line is often all there is to go on.
  * @param {string} ip - The camera address.
  * @param {string} path - The path, '/' or '/stok=.../ds'.
  * @param {object|string} body - The JSON body, or an already-serialized string
  * when the exact bytes matter (the secure envelope is signed, so it must be sent
  * byte-for-byte as it was hashed).
  * @param {object} [headers] - Extra headers (the secure envelope needs some).
+ * @param {object} [options] - For the tests: `port` and `timeoutMs`.
  * @returns {Promise<object>} The parsed JSON answer.
  * @example
  * await post('192.168.1.20', '/', { method: 'login', params: {} });
  */
-function post(ip, path, body, headers = {}) {
+export function post(ip, path, body, headers = {}, options = {}) {
+  const port = options.port ?? LOCAL_API_PORT;
+  const timeoutMs = options.timeoutMs ?? LOCAL_API_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const payload = typeof body === 'string' ? body : JSON.stringify(body);
     let raw = Buffer.alloc(0);
     let settled = false;
+    let stage = 'connect';
 
     /**
      * Settle once, and always release the socket.
@@ -176,47 +231,65 @@ function post(ip, path, body, headers = {}) {
       }
     };
 
-    // The camera serves a self-signed certificate; the password digest is what
-    // authenticates the peer here, not the certificate chain.
-    const socket = tls.connect(
-      { host: ip, port: LOCAL_API_PORT, rejectUnauthorized: false },
-      () => {
-        // These headers are not decoration: the firmware answers `200 OK` with
-        // an EMPTY body unless the request looks like it comes from the Tapo
-        // app — `requestByApp` and the app User-Agent in particular. Measured on
-        // a C610: without them the camera echoes the request back and returns
-        // nothing at all.
-        const head =
-          `POST ${path} HTTP/1.1\r\n` +
-          `Host: ${ip}\r\n` +
-          `Referer: https://${ip}\r\n` +
-          `Accept: application/json\r\n` +
-          `User-Agent: Tapo CameraClient Android\r\n` +
-          `requestByApp: true\r\n` +
-          `Content-Type: application/json; charset=UTF-8\r\n` +
-          `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
-          Object.entries(headers)
-            .map(([key, value]) => `${key}: ${value}\r\n`)
-            .join('') +
-          // Closing tells the firmware to flush and hang up, so the response is
-          // complete by the time the socket ends.
-          `Connection: close\r\n\r\n`;
-        socket.write(head + payload);
-      },
-    );
-
-    const timer = setTimeout(() => settle(new Error('TAPO_LOCAL_TIMEOUT')), LOCAL_API_TIMEOUT_MS);
-
-    socket.on('data', (chunk) => {
-      raw = Buffer.concat([raw, chunk]);
-    });
-    socket.on('end', () => {
+    /**
+     * Parse what was received and settle with it.
+     * @example
+     * finish();
+     */
+    const finish = () => {
       try {
         settle(null, parseCameraResponse(raw));
       } catch (e) {
         settle(e);
       }
+    };
+
+    // The camera serves a self-signed certificate; the password digest is what
+    // authenticates the peer here, not the certificate chain.
+    const socket = tls.connect({ host: ip, port, rejectUnauthorized: false }, () => {
+      stage = 'response';
+      // These headers are not decoration: the firmware answers `200 OK` with
+      // an EMPTY body unless the request looks like it comes from the Tapo
+      // app — `requestByApp` and the app User-Agent in particular. Measured on
+      // a C610: without them the camera echoes the request back and returns
+      // nothing at all.
+      const head =
+        `POST ${path} HTTP/1.1\r\n` +
+        `Host: ${ip}\r\n` +
+        `Referer: https://${ip}\r\n` +
+        `Accept: application/json\r\n` +
+        `User-Agent: Tapo CameraClient Android\r\n` +
+        `requestByApp: true\r\n` +
+        `Content-Type: application/json; charset=UTF-8\r\n` +
+        `Content-Length: ${Buffer.byteLength(payload)}\r\n` +
+        Object.entries(headers)
+          .map(([key, value]) => `${key}: ${value}\r\n`)
+          .join('') +
+        // Closing tells the firmware to flush and hang up; the answer's own
+        // framing is watched as well, for a firmware that does not.
+        `Connection: close\r\n\r\n`;
+      socket.write(head + payload);
     });
+
+    // The TCP connection is up: anything stuck from here on is TLS or later.
+    socket.on('connect', () => {
+      if (stage === 'connect') {
+        stage = 'tls';
+      }
+    });
+
+    const timer = setTimeout(() => {
+      const where = raw.length > 0 ? `partial:${raw.length}` : stage;
+      settle(new Error(`TAPO_LOCAL_TIMEOUT:${where}`));
+    }, timeoutMs);
+
+    socket.on('data', (chunk) => {
+      raw = Buffer.concat([raw, chunk]);
+      if (isResponseComplete(raw)) {
+        finish();
+      }
+    });
+    socket.on('end', finish);
     socket.on('error', (e) => settle(e));
   });
 }
