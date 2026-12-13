@@ -295,6 +295,31 @@ export function post(ip, path, body, headers = {}, options = {}) {
 }
 
 /**
+ * Name the request a camera stopped answering, on the error itself.
+ *
+ * A probe goes through three requests (login, login with the digest, the
+ * encrypted call), and "timed out" alone does not say which: a camera that
+ * answers the first step instantly from a shell (measured on a C230) can still
+ * time out later in the sequence. Only an unreachable failure is labelled, so
+ * every other check on the message (bad password, lockout codes) is untouched.
+ * @param {string} step - 'login1', 'login2' or 'request'.
+ * @param {Promise<object>} pending - The request.
+ * @returns {Promise<object>} The same answer.
+ * @example
+ * await atStep('login1', post(ip, '/', body));
+ */
+async function atStep(step, pending) {
+  try {
+    return await pending;
+  } catch (e) {
+    if (isUnreachable(e)) {
+      e.message = `${e.message}@${step}`;
+    }
+    throw e;
+  }
+}
+
+/**
  * Client of the local API of ONE camera. It owns the session (token, AES keys,
  * sequence number) and re-authenticates on its own when the camera drops it.
  * @example
@@ -307,11 +332,13 @@ export class TapoLocalApi {
    * @param {string} password - The password the camera authenticates against
    * (the TP-Link cloud one for a camera with no camera account).
    * @param {string} [username] - The login user, 'admin' by default.
+   * @param {object} [transport] - For the tests: `port` and `timeoutMs`.
    */
-  constructor(ip, password, username = 'admin') {
+  constructor(ip, password, username = 'admin', transport = {}) {
     this.ip = ip;
     this.password = password;
     this.username = username;
+    this.transport = transport;
 
     /** @type {string|null} */
     this.stok = null;
@@ -418,10 +445,19 @@ export class TapoLocalApi {
   async login() {
     this.cnonce = crypto.randomBytes(8).toString('hex').toUpperCase();
 
-    const first = await post(this.ip, '/', {
-      method: 'login',
-      params: { cnonce: this.cnonce, encrypt_type: '3', username: this.username },
-    });
+    const first = await atStep(
+      'login1',
+      post(
+        this.ip,
+        '/',
+        {
+          method: 'login',
+          params: { cnonce: this.cnonce, encrypt_type: '3', username: this.username },
+        },
+        {},
+        this.transport,
+      ),
+    );
 
     const data = first?.result?.data || {};
     const { nonce, device_confirm: deviceConfirm } = data;
@@ -444,15 +480,24 @@ export class TapoLocalApi {
     this.hashMethod = matched;
 
     const digest = hashUpper('sha256', this.hashedPassword() + this.cnonce + nonce);
-    const second = await post(this.ip, '/', {
-      method: 'login',
-      params: {
-        cnonce: this.cnonce,
-        encrypt_type: '3',
-        digest_passwd: digest + this.cnonce + nonce,
-        username: this.username,
-      },
-    });
+    const second = await atStep(
+      'login2',
+      post(
+        this.ip,
+        '/',
+        {
+          method: 'login',
+          params: {
+            cnonce: this.cnonce,
+            encrypt_type: '3',
+            digest_passwd: digest + this.cnonce + nonce,
+            username: this.username,
+          },
+        },
+        {},
+        this.transport,
+      ),
+    );
 
     const stok = second?.result?.stok;
     if (!stok) {
@@ -512,10 +557,16 @@ export class TapoLocalApi {
       hashUpper('sha256', this.hashedPassword() + this.cnonce) + serialized + String(this.seq),
     );
 
-    const answer = await post(this.ip, `/stok=${this.stok}/ds`, serialized, {
-      Seq: String(this.seq),
-      Tapo_tag: tag,
-    });
+    const answer = await atStep(
+      'request',
+      post(
+        this.ip,
+        `/stok=${this.stok}/ds`,
+        serialized,
+        { Seq: String(this.seq), Tapo_tag: tag },
+        this.transport,
+      ),
+    );
 
     const response = answer?.result?.response;
     if (typeof response !== 'string') {
