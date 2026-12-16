@@ -159,9 +159,11 @@ jobs:
     with:
       version: ${{ needs.prepare.outputs.version }}
 
-  # The image exists: main may now announce the version. A fast-forward only,
-  # never a force push: if main moved during the build, the job fails and says
-  # how to finish by hand.
+  # The image exists: main may now announce the version. A fast-forward when
+  # main did not move; otherwise (pull requests merged during the build) the tag
+  # is merged into main, never a force push. That merge starts this workflow
+  # again, which releases the newer commits as the next version. Only a real
+  # conflict needs a hand.
   publish:
     needs: [prepare, build]
     runs-on: ubuntu-latest
@@ -180,11 +182,28 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          git fetch origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
-          if ! git push origin "refs/tags/v${VERSION}^{commit}:refs/heads/${GITHUB_REF_NAME}"; then
-            echo "::error::${GITHUB_REF_NAME} moved during the release, or is protected. The image of ${VERSION} is published: merge the tag into ${GITHUB_REF_NAME} (git merge v${VERSION}) and push, then run the GitHub releases workflow by hand."
-            exit 1
-          fi
+          tag="v${VERSION}"
+          branch="$GITHUB_REF_NAME"
+          by_hand="The image of ${VERSION} is published: merge the tag into ${branch} (git merge ${tag}) and push, then run the GitHub releases workflow by hand."
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "refs/tags/${tag}:refs/tags/${tag}"
+          # Several attempts: main can move again between the fetch and the push.
+          for attempt in 1 2 3 4 5; do
+            git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+            git checkout -B "$branch" "refs/remotes/origin/${branch}"
+            if ! git merge --ff --no-edit "$tag"; then
+              echo "::error::${branch} moved during the release and conflicts with ${tag}. ${by_hand}"
+              exit 1
+            fi
+            if git push origin "HEAD:refs/heads/${branch}"; then
+              exit 0
+            fi
+            echo "Push refused (attempt ${attempt}): ${branch} moved again, or is protected."
+            sleep 3
+          done
+          echo "::error::${branch} could not be moved to ${tag}. ${by_hand}"
+          exit 1
 
   github-release:
     needs: publish
