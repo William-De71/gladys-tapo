@@ -594,6 +594,14 @@ export async function probePrivacyMode(camera, config) {
         `"${camera.name}" rejected the Tapo password on its local API: no privacy switch. ` +
           `This camera does not open its local API to Gladys; its other features are unaffected.`,
       );
+    } else if (unreachable) {
+      // Not a refusal: the camera said nothing at all. The stage in the error
+      // (connect, tls, response, partial) is what tells a closed port from a
+      // firmware that answers and never hangs up.
+      logger.info(
+        `"${camera.name}" did not answer on its local API (port 443, ${e.message}): ` +
+          `no privacy switch for now, retried at the next discovery`,
+      );
     } else {
       logger.info(
         `"${camera.name}" refused the local session (${e.message}): no privacy switch created`,
