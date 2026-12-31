@@ -1160,7 +1160,9 @@ export function createApp(gladys, options = {}) {
     try {
       // Load the devices the user created, so the event watcher knows what to poll.
       const devices = await gladys.getDevices();
-      await publishDevices();
+      // After a power cut the cloud or a device may not answer yet: the devices
+      // already created are polled locally, a failed discovery must not stop that.
+      await publishDevices().catch((e) => logger.error('Publish at startup failed', e));
       if (isConfigured(config) && startedWith === JSON.stringify(config) && watcher.timer) {
         logger.info('Reconnected to Gladys: the watchers keep running');
         return;
