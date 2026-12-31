@@ -60,6 +60,23 @@ test('an account with no device says so, and publishes an empty discovery', asyn
   assert.match(gladys.fake.connectionStatus.message.en, /No device found/);
 });
 
+test('a failed discovery at startup does not prevent the polling', async (t) => {
+  const gladys = createFakeGladys({
+    selector: 'ext-tapo',
+    config: { email: 'user@example.com', password: 'secret' },
+  });
+  const cloud = new FakeCloud();
+  cloud.getDevices = async () => {
+    throw new Error('TAPO_CLOUD_UNREACHABLE:fetch failed');
+  };
+  const app = createApp(gladys, { cloud });
+  t.after(() => app.shutdown());
+  await gladys.connect();
+  await settle();
+  assert.ok(app.smartManager.timer, 'the plugs, lights and sensors are polled');
+  assert.ok(app.watcher.timer, 'the cameras are watched');
+});
+
 test('every configuration action of the manifest is wired', async (t) => {
   const { gladys } = await start(t);
   for (const key of [
