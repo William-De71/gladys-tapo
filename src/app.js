@@ -48,6 +48,24 @@ import { SmartManager, isSmartDevice } from './smart/manager.js';
 import { FAMILIES } from './smart/model.js';
 import { createSceneEvents } from './sceneEvents.js';
 
+/** Minutes before each retry of a failed discovery; the last delay repeats. */
+const DISCOVERY_RETRY_MINUTES = [1, 2, 5];
+
+const CREDENTIALS_REFUSED_MESSAGE = {
+  en: 'Connection refused: check your Tapo email and password.',
+  fr: 'Connexion refusée : vérifiez votre e-mail et votre mot de passe Tapo.',
+  de: 'Verbindung abgelehnt: Prüfen Sie Ihre Tapo-E-Mail und Ihr Passwort.',
+  es: 'Conexión rechazada: compruebe su correo electrónico y su contraseña de Tapo.',
+};
+
+// "May be": Gladys refusing the published devices ends up here too.
+const DISCOVERY_FAILED_MESSAGE = {
+  en: 'The discovery failed, the Tapo cloud may be unreachable: devices already created keep being read locally, the discovery will be retried.',
+  fr: 'La découverte a échoué, le cloud Tapo est peut-être injoignable : les appareils déjà créés restent lus en local, la découverte sera relancée.',
+  de: 'Die Suche ist fehlgeschlagen, die Tapo-Cloud ist möglicherweise nicht erreichbar: Bereits angelegte Geräte werden weiter lokal gelesen, die Suche wird wiederholt.',
+  es: 'La búsqueda ha fallado, es posible que la nube Tapo no esté accesible: los dispositivos ya creados se siguen leyendo en local, la búsqueda se repetirá.',
+};
+
 /**
  * Register every handler on the SDK instance. Call it BEFORE `connect()`.
  * @param {object} gladys - The Gladys SDK instance (real or fake).
@@ -419,6 +437,9 @@ export function createApp(gladys, options = {}) {
   let publishing = null;
   let publishQueued = null;
 
+  /** The pending retry of a failed discovery: one at most. */
+  let discoveryRetryTimer = null;
+
   /**
    * Refresh the configuration, list the cameras and publish them.
    *
@@ -459,6 +480,7 @@ export function createApp(gladys, options = {}) {
     config = normalizeConfig(await gladys.getConfig());
 
     if (!isConfigured(config)) {
+      lastProblems = [];
       await gladys
         .setConnectionStatus(false, {
           en: 'Fill in your Tapo account (email and password) to find your cameras.',
@@ -486,6 +508,11 @@ export function createApp(gladys, options = {}) {
     const devices = [...cameraDevices, ...smart.devices];
     lastProblems = smart.problems;
     await gladys.publishDiscoveredDevices(devices);
+    // A scan or an action that reached every plug makes the pending retry useless.
+    // One still unread keeps it: only a later publish records a new IP.
+    if (!hasMissingDevice()) {
+      clearTimeout(discoveryRetryTimer);
+    }
 
     // Declare the battery models to the guard right away. It must know a camera
     // runs on battery BEFORE that camera has ever reported a level: a battery
@@ -502,6 +529,64 @@ export function createApp(gladys, options = {}) {
     const status = connectionStatusFor(devices, smart.problems);
     await gladys.setConnectionStatus(status.connected, status.message).catch(() => {});
     return devices;
+  }
+
+  /**
+   * Tell whether the last discovery left a plug, a light or a hub unread.
+   * @returns {boolean} True when one may still be starting, or have a new IP.
+   * @example
+   * hasMissingDevice();
+   */
+  function hasMissingDevice() {
+    return lastProblems.some(({ reason }) => reason === 'address' || reason === 'unreachable');
+  }
+
+  /**
+   * Schedule the next discovery, in place of the pending one.
+   * @param {number} retries - The retries already made.
+   * @example
+   * scheduleRetry(0);
+   */
+  function scheduleRetry(retries) {
+    clearTimeout(discoveryRetryTimer);
+    const minutes = DISCOVERY_RETRY_MINUTES[retries] ?? DISCOVERY_RETRY_MINUTES.at(-1);
+    discoveryRetryTimer = setTimeout(() => publishWithRetry(retries + 1), minutes * 60 * 1000);
+  }
+
+  /**
+   * Publish the devices, and retry later when it fails or leaves a device unread:
+   * after a power cut the cloud and the devices may answer long after Gladys
+   * started, and only a publish records the new address a device got from the
+   * router. Never rejects, so the devices already created are polled meanwhile.
+   * @param {number} [retries] - The retries already made.
+   * @returns {Promise<void>} Resolves once published, or the failure reported.
+   * @example
+   * await publishWithRetry();
+   */
+  async function publishWithRetry(retries = 0) {
+    clearTimeout(discoveryRetryTimer);
+    try {
+      await publishDevices();
+      // Same delays as a failed discovery: the plug may still be starting.
+      if (hasMissingDevice()) {
+        scheduleRetry(retries);
+      }
+    } catch (e) {
+      logger.error(`The Tapo discovery failed: ${e.message}`);
+      // Refused credentials stay refused until the user changes them.
+      const refused = e instanceof TapoAuthError;
+      if (refused) {
+        clearTimeout(discoveryRetryTimer);
+      } else {
+        scheduleRetry(retries);
+      }
+      await gladys
+        .setConnectionStatus(
+          false,
+          refused ? CREDENTIALS_REFUSED_MESSAGE : DISCOVERY_FAILED_MESSAGE,
+        )
+        .catch(() => {});
+    }
   }
 
   // --- Discovery: the user asks for the list of devices ------------------------
@@ -808,12 +893,7 @@ export function createApp(gladys, options = {}) {
     } catch (e) {
       logger.error('The Tapo connection test failed', e);
       if (e instanceof TapoAuthError) {
-        return {
-          en: 'Connection refused: check your Tapo email and password.',
-          fr: 'Connexion refusée : vérifiez votre e-mail et votre mot de passe Tapo.',
-          de: 'Verbindung abgelehnt: Prüfen Sie Ihre Tapo-E-Mail und Ihr Passwort.',
-          es: 'Conexión rechazada: compruebe su correo electrónico y su contraseña de Tapo.',
-        };
+        return CREDENTIALS_REFUSED_MESSAGE;
       }
       return {
         en: `Connection failed: ${e.message}`,
@@ -1138,7 +1218,7 @@ export function createApp(gladys, options = {}) {
     // Same reasoning for the PTZ clients: each holds the credentials it was built
     // with, so a corrected camera password would never reach the camera.
     ptzClients.clear();
-    await publishDevices().catch((e) => logger.error('Re-publish after config update failed', e));
+    await publishWithRetry();
     if (isConfigured(config)) {
       // Thresholds first: the watcher polls straight away, and a tick landing
       // before the new thresholds were applied would decide on the old ones.
@@ -1160,9 +1240,7 @@ export function createApp(gladys, options = {}) {
     try {
       // Load the devices the user created, so the event watcher knows what to poll.
       const devices = await gladys.getDevices();
-      // After a power cut the cloud or a device may not answer yet: the devices
-      // already created are polled locally, a failed discovery must not stop that.
-      await publishDevices().catch((e) => logger.error('Publish at startup failed', e));
+      await publishWithRetry();
       if (isConfigured(config) && startedWith === JSON.stringify(config) && watcher.timer) {
         logger.info('Reconnected to Gladys: the watchers keep running');
         return;
@@ -1214,10 +1292,11 @@ export function createApp(gladys, options = {}) {
   });
 
   /**
-   * Stop every loop: events, SMART devices, image refresh.
+   * Stop every loop: discovery retry, events, SMART devices, image refresh.
    * @returns {Promise<void>} Resolves once stopped.
    */
   async function shutdown() {
+    clearTimeout(discoveryRetryTimer);
     watcher.stop();
     smartManager.stop();
     stopImageRefresh();
