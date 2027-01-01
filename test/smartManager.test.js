@@ -229,7 +229,8 @@ test('a device that cannot be read keeps the devices Gladys already has', async 
         family: FAMILIES.PLUG,
       },
     ],
-    [previous],
+    // `null` is what Gladys returns, and refuses in a published device.
+    [{ ...previous, poll_frequency: null }],
     config,
   );
   assert.deepEqual(devices, [previous], 'a scan never takes away what was already there');
