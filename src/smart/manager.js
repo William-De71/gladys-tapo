@@ -256,11 +256,16 @@ export class SmartManager {
    * manager.previousDevicesOf(physical, known);
    */
   previousDevicesOf(physical, knownDevices) {
-    return (knownDevices || []).filter(
-      (device) =>
-        isSmartDevice(device) &&
-        paramOf(device, DEVICE_PARAMS.CLOUD_DEVICE_ID).toUpperCase() ===
-          String(physical.cloudDeviceId).toUpperCase(),
+    return (
+      (knownDevices || [])
+        .filter(
+          (device) =>
+            isSmartDevice(device) &&
+            paramOf(device, DEVICE_PARAMS.CLOUD_DEVICE_ID).toUpperCase() ===
+              String(physical.cloudDeviceId).toUpperCase(),
+        )
+        // Gladys returns `null` here for these devices, and refuses it back.
+        .map(({ poll_frequency: _pollFrequency, ...device }) => device)
     );
   }
 
