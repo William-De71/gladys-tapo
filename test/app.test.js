@@ -143,20 +143,21 @@ const PLUG_WITHOUT_ADDRESS = {
   family: 'plug',
 };
 
-test('a plug that is not found is looked for again after 1, 2, then every 5 minutes', async (t) => {
+test('a plug that is not found is looked for again a few times, not forever', async (t) => {
   const { gladys, cloud, wait } = await startWithFailingCloud(t, [], [PLUG_WITHOUT_ADDRESS]);
   assert.match(gladys.fake.connectionStatus.message.en, /Prise/, 'the plug is named');
-  for (const [retries, minutes] of [1, 2, 5, 5].entries()) {
+  for (const [retries, minutes] of [1, 2, 5, 5, 5, 5].entries()) {
     await wait(minutes * MINUTE_MS - 1);
     assert.equal(cloud.calls, retries + 1, `no retry before ${minutes} min`);
     await wait(1);
     assert.equal(cloud.calls, retries + 2, `a retry after ${minutes} min`);
   }
-  cloud.devices = [];
-  await wait(5 * MINUTE_MS);
-  assert.equal(cloud.calls, 6, 'the plug left the account');
   await wait(60 * MINUTE_MS);
-  assert.equal(cloud.calls, 6, 'no retry once nothing is missing');
+  assert.equal(cloud.calls, 7, 'a plug still missing is left until a scan');
+  await gladys.fake.scanRequest();
+  assert.equal(cloud.calls, 8);
+  await wait(MINUTE_MS);
+  assert.equal(cloud.calls, 9, 'a scan starts the search again');
 });
 
 test('an unread plug already in Gladys is published again, without its empty poll frequency', async (t) => {
@@ -223,6 +224,40 @@ test('stopping cancels the pending retry, even after two failures at once', asyn
   await app.shutdown();
   await wait(60 * MINUTE_MS);
   assert.equal(cloud.calls, 3);
+});
+
+test('stopping during a retry does not schedule another one', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let calls = 0;
+  let release;
+  const gladys = createFakeGladys({
+    selector: 'ext-tapo',
+    config: { email: 'user@example.com', password: 'secret' },
+  });
+  const app = createApp(gladys, {
+    cloud: {
+      token: null,
+      getDevices: async () => {
+        calls += 1;
+        if (calls > 1) {
+          await new Promise((resolve) => {
+            release = resolve;
+          });
+        }
+        throw new Error('TAPO_CLOUD_UNREACHABLE:fetch failed');
+      },
+    },
+  });
+  t.after(() => app.shutdown());
+  await gladys.connect();
+  t.mock.timers.tick(MINUTE_MS);
+  await new Promise((resolve) => setImmediate(resolve));
+  await app.shutdown();
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(60 * MINUTE_MS);
+  assert.equal(calls, 2);
 });
 
 test('every configuration action of the manifest is wired', async (t) => {
