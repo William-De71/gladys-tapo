@@ -51,6 +51,9 @@ import { createSceneEvents } from './sceneEvents.js';
 /** Minutes before each retry of a failed discovery; the last delay repeats. */
 const DISCOVERY_RETRY_MINUTES = [1, 2, 5];
 
+/** Retries while a plug, light or hub stays unread; a device unplugged for good must not wake the cameras forever. */
+const MISSING_DEVICE_RETRIES = 6;
+
 const CREDENTIALS_REFUSED_MESSAGE = {
   en: 'Connection refused: check your Tapo email and password.',
   fr: 'Connexion refusée : vérifiez votre e-mail et votre mot de passe Tapo.',
@@ -440,6 +443,9 @@ export function createApp(gladys, options = {}) {
   /** The pending retry of a failed discovery: one at most. */
   let discoveryRetryTimer = null;
 
+  let missingDeviceRetries = 0;
+  let discoveryStopped = false;
+
   /**
    * Refresh the configuration, list the cameras and publish them.
    *
@@ -549,6 +555,9 @@ export function createApp(gladys, options = {}) {
    */
   function scheduleRetry(retries) {
     clearTimeout(discoveryRetryTimer);
+    if (discoveryStopped) {
+      return;
+    }
     const minutes = DISCOVERY_RETRY_MINUTES[retries] ?? DISCOVERY_RETRY_MINUTES.at(-1);
     discoveryRetryTimer = setTimeout(() => publishWithRetry(retries + 1), minutes * 60 * 1000);
   }
@@ -565,14 +574,19 @@ export function createApp(gladys, options = {}) {
    */
   async function publishWithRetry(retries = 0) {
     clearTimeout(discoveryRetryTimer);
+    if (retries === 0) {
+      missingDeviceRetries = 0;
+    }
     try {
       await publishDevices();
-      // Same delays as a failed discovery: the plug may still be starting.
-      if (hasMissingDevice()) {
-        scheduleRetry(retries);
+      // The cloud answered: a device still unread may be unplugged for good.
+      if (hasMissingDevice() && missingDeviceRetries < MISSING_DEVICE_RETRIES) {
+        scheduleRetry(missingDeviceRetries);
+        missingDeviceRetries += 1;
       }
     } catch (e) {
-      logger.error(`The Tapo discovery failed: ${e.message}`);
+      // The first failure is the one to notice; the retries would fill the log.
+      (retries === 0 ? logger.error : logger.warn)(`The Tapo discovery failed: ${e.message}`);
       // Refused credentials stay refused until the user changes them.
       const refused = e instanceof TapoAuthError;
       if (refused) {
@@ -593,6 +607,10 @@ export function createApp(gladys, options = {}) {
   gladys.onScanRequest(async () => {
     logger.info('onScanRequest -> listing the Tapo cameras');
     await publishDevices();
+    if (hasMissingDevice()) {
+      missingDeviceRetries = 0;
+      scheduleRetry(0);
+    }
   });
 
   // --- Device created by the user --------------------------------------------
@@ -1296,6 +1314,7 @@ export function createApp(gladys, options = {}) {
    * @returns {Promise<void>} Resolves once stopped.
    */
   async function shutdown() {
+    discoveryStopped = true;
     clearTimeout(discoveryRetryTimer);
     watcher.stop();
     smartManager.stop();
